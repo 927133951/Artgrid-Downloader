@@ -7,6 +7,11 @@ import shutil
 import time
 import requests
 from core.ffmpeg_manager import get_ffmpeg_path
+
+class CDNBlockedError(Exception):
+    """CDN 限流/封禁（CloudFront 403）：出口 IP 被临时拒绝，需更换代理节点或稍后重试。"""
+    pass
+
 class M3U8Downloader:
     HEADERS = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -69,6 +74,8 @@ class M3U8Downloader:
     def parse_m3u8_segments(m3u8_url):
         try:
             resp = requests.get(m3u8_url, headers=M3U8Downloader.HEADERS, timeout=30)
+            if resp.status_code == 403:
+                raise CDNBlockedError("CDN限流(403)：出口IP被临时封禁，请更换代理节点或稍后再试")
             if resp.status_code != 200:
                 return []
             content = resp.text
@@ -106,29 +113,50 @@ class M3U8Downloader:
                     else:
                         segments.append(base_url + line)
             return segments
+        except CDNBlockedError:
+            raise
         except Exception:
             return []
     @staticmethod
     def download_segments_to_memory(m3u8_url, progress_callback=None):
         if progress_callback:
             progress_callback("正在解析视频分片列表...")
-        segments = M3U8Downloader.parse_m3u8_segments(m3u8_url)
-        if not segments:
-            playlist_url = m3u8_url.replace("_2160p_", "_playlist_")
-            if playlist_url != m3u8_url:
-                if progress_callback:
-                    progress_callback("尝试备用解析...")
-                segments = M3U8Downloader.parse_m3u8_segments(playlist_url)
+        def _parse_with_fallback(url):
+            segs = M3U8Downloader.parse_m3u8_segments(url)
+            if not segs:
+                playlist_url = url.replace("_2160p_", "_playlist_")
+                if playlist_url != url:
+                    if progress_callback:
+                        progress_callback("尝试备用解析...")
+                    segs = M3U8Downloader.parse_m3u8_segments(playlist_url)
+            return segs
+
+        try:
+            segments = _parse_with_fallback(m3u8_url)
+        except CDNBlockedError as e:
+            if progress_callback:
+                progress_callback(f"解析失败：{e}")
+            return None
         if not segments:
             if progress_callback:
-                progress_callback("解析失败：未找到视频分片")
+                progress_callback("解析失败：网络链路可能被限流，60秒后自动重试...")
+            time.sleep(60)
+            try:
+                segments = _parse_with_fallback(m3u8_url)
+            except CDNBlockedError as e:
+                if progress_callback:
+                    progress_callback(f"解析失败：{e}")
+                return None
+        if not segments:
+            if progress_callback:
+                progress_callback("解析失败：未找到视频分片（链路限流或链接失效），请更换代理节点或稍后再试")
             return None
         total = len(segments)
         if progress_callback:
             progress_callback(f"共 {total} 个分片，开始下载...")
         buffer = bytearray()
         for i, seg_url in enumerate(segments):
-            for retry in range(3):
+            for retry in range(5):
                 try:
                     resp = requests.get(seg_url, headers=M3U8Downloader.HEADERS, timeout=120)
                     if resp.status_code == 200:
@@ -136,16 +164,26 @@ class M3U8Downloader:
                         pct = int((i + 1) / total * 100)
                         if progress_callback:
                             progress_callback(f"下载中: {pct}% ({i+1}/{total})")
+                        time.sleep(0.5)
                         break
-                    elif retry == 2:
+                    elif resp.status_code == 403:
+                        if progress_callback:
+                            progress_callback("下载中止：CDN限流(403)，出口IP被临时封禁，请更换代理节点或稍后再试")
+                        return None
+                    elif retry == 4:
                         if progress_callback:
                             progress_callback(f"分片 {i+1} 下载失败: HTTP {resp.status_code}")
                         return None
+                    else:
+                        time.sleep(2 * (retry + 1))
                 except requests.exceptions.RequestException as e:
-                    if retry == 2:
+                    if retry == 4:
                         if progress_callback:
                             progress_callback(f"分片 {i+1} 出错: {str(e)[:80]}")
                         return None
+                    if progress_callback:
+                        progress_callback(f"分片 {i+1} 连接被掐断，{2*(retry+1)}秒后重试({retry+1}/5)...")
+                    time.sleep(2 * (retry + 1))
         size_mb = len(buffer) / 1024 / 1024
         if progress_callback:
             progress_callback(f"分片下载完成: {size_mb:.1f}MB，正在保存...")
